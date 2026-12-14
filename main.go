@@ -17,7 +17,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"embeddedkv/internal/keycodec"
+	"github.com/fcasibu/embedded-kv/internal/keycodec"
 )
 
 const (
