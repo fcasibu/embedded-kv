@@ -1,8 +1,7 @@
-package main
+package embeddedkv
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"sync"
 
@@ -68,6 +67,12 @@ func DefaultOptions() BitCaskOpts {
 	}
 }
 
+func (b *BitCaskHandle[K, V]) Debug() {
+	for k, v := range b.keyDir {
+		fmt.Printf("%+v: %+v\n", k, v)
+	}
+}
+
 func (b *BitCaskHandle[K, V]) Get(key K) (V, bool) {
 	panic("not implemented")
 }
@@ -91,17 +96,4 @@ func (b *BitCaskHandle[K, V]) Sync() bool {
 }
 func (b *BitCaskHandle[K, V]) Close() bool {
 	panic("not implemented")
-}
-
-type ID string
-
-func main() {
-	bitcask, err := Open[ID, string]("store", DefaultOptions())
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	for k, v := range bitcask.keyDir {
-		fmt.Printf("%+v: %+v\n", k, v)
-	}
 }
