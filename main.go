@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+
+	"embeddedkv/internal/keycodec"
 )
 
 const (
@@ -52,9 +54,10 @@ type keyDirEntry struct {
 // TODO(fcasibu): named string types for K does not work atm
 // e.g. type ID string
 type BitCaskHandle[K comparable, V any] struct {
-	mu     sync.RWMutex
-	root   *os.Root
-	keyDir map[K]*keyDirEntry
+	mu       sync.RWMutex
+	root     *os.Root
+	keyDir   map[K]*keyDirEntry
+	keyCodec keycodec.KeyCodec[K]
 }
 
 type BitCaskOpts struct {
@@ -82,7 +85,12 @@ func Open[K comparable, V any](dirname string, opts BitCaskOpts) (*BitCaskHandle
 		}
 	}()
 
-	keyDir, err := recoverKeyDir[K](root)
+	keyCodec, err := keycodec.Codec[K]()
+	if err != nil {
+		return nil, err
+	}
+
+	keyDir, err := recoverKeyDir(root, keyCodec)
 	if err != nil {
 		return nil, err
 	}
@@ -90,8 +98,9 @@ func Open[K comparable, V any](dirname string, opts BitCaskOpts) (*BitCaskHandle
 	initialized = true
 
 	return &BitCaskHandle[K, V]{
-		root:   root,
-		keyDir: keyDir,
+		root:     root,
+		keyDir:   keyDir,
+		keyCodec: keyCodec,
 	}, nil
 }
 
@@ -127,8 +136,10 @@ func (b *BitCaskHandle[K, V]) Close() bool {
 	panic("not implemented")
 }
 
+type ID string
+
 func main() {
-	bitcask, err := Open[string, string]("store", DefaultOptions())
+	bitcask, err := Open[ID, string]("store", DefaultOptions())
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -144,7 +155,7 @@ type record[K comparable] struct {
 	entry *keyDirEntry
 }
 
-func readEntry[K comparable](file *os.File) ([]record[K], error) {
+func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]record[K], error) {
 	buf := make([]byte, headerSize)
 	errInvalidData := fmt.Errorf("%s contains invalid data", file.Name())
 
@@ -189,18 +200,9 @@ func readEntry[K comparable](file *os.File) ([]record[K], error) {
 			return nil, errInvalidData
 		}
 
-		var key K
-		switch k := any(&key).(type) {
-		case *string:
-			*k = string(payloadBuf[:data.KeySize])
-		default:
-			keyConsumed, err := binary.Decode(payloadBuf[:data.KeySize], binary.BigEndian, k)
-			if err != nil {
-				return nil, err
-			}
-			if keyConsumed != int(data.KeySize) {
-				return nil, errInvalidData
-			}
+		key, err := keyCodec.Decode(payloadBuf[:data.KeySize])
+		if err != nil {
+			return nil, err
 		}
 
 		entry := &keyDirEntry{id: file.Name(), valueSize: data.ValueSize, timestamp: data.Timestamp}
@@ -211,7 +213,7 @@ func readEntry[K comparable](file *os.File) ([]record[K], error) {
 	}
 }
 
-func readEntryHints[K comparable](file *os.File) ([]record[K], error) {
+func readEntryHints[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]record[K], error) {
 	buf := make([]byte, hintHeaderSize)
 	errInvalidData := fmt.Errorf("%s contains invalid data", file.Name())
 
@@ -254,19 +256,9 @@ func readEntryHints[K comparable](file *os.File) ([]record[K], error) {
 			return nil, errInvalidData
 		}
 
-		var key K
-
-		switch k := any(&key).(type) {
-		case *string:
-			*k = string(keyBuf)
-		default:
-			keyConsumed, err := binary.Decode(keyBuf, binary.BigEndian, k)
-			if err != nil {
-				return nil, err
-			}
-			if keyConsumed != int(data.KeySize) {
-				return nil, errInvalidData
-			}
+		key, err := keyCodec.Decode(keyBuf)
+		if err != nil {
+			return nil, err
 		}
 
 		entry := &keyDirEntry{id: file.Name(), valueSize: data.ValueSize, timestamp: data.Timestamp}
@@ -275,7 +267,7 @@ func readEntryHints[K comparable](file *os.File) ([]record[K], error) {
 	}
 }
 
-func recoverKeyDir[K comparable](root *os.Root) (map[K]*keyDirEntry, error) {
+func recoverKeyDir[K comparable](root *os.Root, keyCodec keycodec.KeyCodec[K]) (map[K]*keyDirEntry, error) {
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return nil, err
@@ -302,7 +294,9 @@ func recoverKeyDir[K comparable](root *os.Root) (map[K]*keyDirEntry, error) {
 		}
 
 		hint := false
+
 		if i+1 < len(entries) {
+
 			hintEntry := entries[i+1]
 			beforeHint, foundHint := strings.CutSuffix(hintEntry.Name(), ".bitcask.hint")
 			if foundHint && beforeHint == before {
@@ -342,9 +336,9 @@ func recoverKeyDir[K comparable](root *os.Root) (map[K]*keyDirEntry, error) {
 		var readErr error
 
 		if dataFile.hint {
-			records, readErr = readEntryHints[K](file)
+			records, readErr = readEntryHints(file, keyCodec)
 		} else {
-			records, readErr = readEntry[K](file)
+			records, readErr = readEntry(file, keyCodec)
 		}
 
 		closeErr := file.Close()
