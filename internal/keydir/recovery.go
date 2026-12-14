@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"unsafe"
 
 	"github.com/fcasibu/embedded-kv/internal/keycodec"
@@ -29,104 +28,152 @@ const (
 	hintHeaderSize = int(timestampSize + keySize + valSize + valuePos)
 )
 
-type Entry struct {
-	id        string
-	valueSize uint32
-	valuePos  atomic.Uint64
-	timestamp uint64
+var (
+	ErrInvalidData = errors.New("invalid data")
+)
+
+type Recovered[K comparable] struct {
+	ActiveFile *os.File
+	KeyDir     map[K]*KeyDirEntry
+	DataFiles  map[string]*os.File
 }
 
-func Recover[K comparable](root *os.Root, keyCodec keycodec.KeyCodec[K]) (map[K]*Entry, error) {
+type dataFile struct {
+	id       uint64
+	name     string
+	hintName string
+}
+
+func Recover[K comparable](root *os.Root, keyCodec keycodec.KeyCodec[K]) (recovered Recovered[K], err error) {
+	recovered = Recovered[K]{
+		DataFiles: make(map[string]*os.File),
+		KeyDir:    make(map[K]*KeyDirEntry),
+	}
+
+	defer func() {
+		if err != nil {
+			for _, file := range recovered.DataFiles {
+				err = errors.Join(err, file.Close())
+			}
+
+			recovered = Recovered[K]{}
+		}
+	}()
+
+	files, err := discoverDataFiles(root)
+	if err != nil {
+		return recovered, err
+	}
+
+	for i, df := range files {
+		active := i == len(files)-1
+
+		flags := os.O_RDONLY
+		if active {
+			flags = os.O_RDWR | os.O_APPEND
+		}
+
+		file, err := root.OpenFile(df.name, flags, 0)
+		if err != nil {
+			return recovered, err
+		}
+
+		recovered.DataFiles[df.name] = file
+
+		if active {
+			recovered.ActiveFile = file
+		}
+
+		records, err := recoverRecords(root, file, df, active, keyCodec)
+		if err != nil {
+			return recovered, err
+		}
+
+		for _, record := range records {
+			record.entry.ID = df.name
+			recovered.KeyDir[record.key] = record.entry
+		}
+	}
+
+	return recovered, nil
+}
+
+func recoverRecords[K comparable](
+	root *os.Root,
+	file *os.File,
+	df dataFile,
+	active bool,
+	codec keycodec.KeyCodec[K],
+) ([]record[K], error) {
+	if active || df.hintName == "" {
+		return readEntry(file, codec)
+	}
+
+	hint, err := root.Open(df.hintName)
+	if err != nil {
+		return nil, err
+	}
+
+	records, readErr := readEntryHints(hint, codec)
+	closeErr := hint.Close()
+
+	return records, errors.Join(readErr, closeErr)
+}
+
+func discoverDataFiles(root *os.Root) ([]dataFile, error) {
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return nil, err
 	}
 
-	type dataFile struct {
-		id   string
-		name string
-		hint bool
-	}
-
+	hints := make(map[string]string)
 	var files []dataFile
 
-	for i := 0; i < len(entries); i++ {
-		entry := entries[i]
-		origEntryName := entry.Name()
+	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
 			continue
 		}
 
-		before, found := strings.CutSuffix(entry.Name(), ".bitcask.data")
+		name := entry.Name()
+
+		if before, found := strings.CutSuffix(name, ".bitcask.hint"); found {
+			hints[before] = name
+			continue
+		}
+
+		before, found := strings.CutSuffix(name, ".bitcask.data")
 		if !found {
 			continue
 		}
 
-		hint := false
-
-		if i+1 < len(entries) {
-			hintEntry := entries[i+1]
-			beforeHint, foundHint := strings.CutSuffix(hintEntry.Name(), ".bitcask.hint")
-			if foundHint && beforeHint == before {
-				entry = hintEntry
-				i++
-				hint = true
-			}
-		}
-
-		if _, err := strconv.ParseUint(before, 10, 64); err != nil {
+		id, err := strconv.ParseUint(before, 10, 64)
+		if err != nil {
 			return nil, fmt.Errorf(
-				"invalid data filename %q: %w",
-				entry.Name(), err,
+				"invalid data filename %q: %w", name, err,
 			)
 		}
 
 		files = append(files, dataFile{
-			id:   origEntryName,
-			name: entry.Name(),
-			hint: hint,
+			id:   id,
+			name: name,
 		})
+	}
+
+	for i := range files {
+		stem := strings.TrimSuffix(files[i].name, ".bitcask.data")
+		files[i].hintName = hints[stem]
 	}
 
 	slices.SortFunc(files, func(a, b dataFile) int {
 		return cmp.Compare(a.id, b.id)
 	})
 
-	keyDir := make(map[K]*Entry)
-
-	for _, dataFile := range files {
-		file, err := root.Open(dataFile.name)
-		if err != nil {
-			return nil, err
-		}
-
-		var records []record[K]
-		var readErr error
-
-		if dataFile.hint {
-			records, readErr = readEntryHints(file, keyCodec)
-		} else {
-			records, readErr = readEntry(file, keyCodec)
-		}
-
-		closeErr := file.Close()
-
-		if err := errors.Join(readErr, closeErr); err != nil {
-			return nil, err
-		}
-
-		for _, record := range records {
-			record.entry.id = dataFile.id
-			keyDir[record.key] = record.entry
-		}
-	}
-
-	return keyDir, nil
+	return files, nil
 }
 
 type record[K comparable] struct {
 	key   K
-	entry *Entry
+	entry *KeyDirEntry
 }
 
 type hintHeader struct {
@@ -145,7 +192,6 @@ type header struct {
 
 func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]record[K], error) {
 	buf := make([]byte, headerSize)
-	errInvalidData := fmt.Errorf("%s contains invalid data", file.Name())
 
 	var records []record[K]
 	var offset uint64
@@ -166,7 +212,7 @@ func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]re
 		}
 
 		if bufConsumed != headerSize {
-			return nil, errInvalidData
+			return nil, ErrInvalidData
 		}
 
 		payloadSize := int64(data.KeySize) + int64(data.ValueSize)
@@ -175,7 +221,7 @@ func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]re
 		payloadRead, err := io.ReadFull(file, payloadBuf)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				return nil, errInvalidData
+				return nil, ErrInvalidData
 			}
 			return nil, err
 		}
@@ -185,7 +231,7 @@ func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]re
 		checksum.Write(payloadBuf)
 
 		if data.CRC != checksum.Sum32() {
-			return nil, errInvalidData
+			return nil, ErrInvalidData
 		}
 
 		key, err := keyCodec.Decode(payloadBuf[:data.KeySize])
@@ -193,8 +239,8 @@ func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]re
 			return nil, err
 		}
 
-		entry := &Entry{id: file.Name(), valueSize: data.ValueSize, timestamp: data.Timestamp}
-		entry.valuePos.Store(offset + uint64(headerSize) + uint64(data.KeySize))
+		entry := &KeyDirEntry{ID: file.Name(), ValueSize: data.ValueSize, Timestamp: data.Timestamp}
+		entry.ValuePos.Store(offset + uint64(headerSize) + uint64(data.KeySize))
 		records = append(records, record[K]{key, entry})
 
 		offset += uint64(bufRead) + uint64(payloadRead)
@@ -249,8 +295,8 @@ func readEntryHints[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) 
 			return nil, err
 		}
 
-		entry := &Entry{id: file.Name(), valueSize: data.ValueSize, timestamp: data.Timestamp}
-		entry.valuePos.Store(uint64(data.ValuePos))
+		entry := &KeyDirEntry{ID: file.Name(), ValueSize: data.ValueSize, Timestamp: data.Timestamp}
+		entry.ValuePos.Store(uint64(data.ValuePos))
 		records = append(records, record[K]{key, entry})
 	}
 }
