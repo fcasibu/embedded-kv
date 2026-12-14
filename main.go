@@ -24,14 +24,15 @@ const (
 	keySize       = unsafe.Sizeof(header{}.KeySize)
 	valSize       = unsafe.Sizeof(header{}.ValueSize)
 
-	headerSize = int(crcSize + timestampSize + keySize + valSize)
+	headerSize     = int(crcSize + timestampSize + keySize + valSize)
+	hintHeaderSize = int(timestampSize + keySize + valSize + unsafe.Sizeof(hintHeader{}.ValuePos))
 )
 
 type hintHeader struct {
 	Timestamp uint64
 	KeySize   uint32
 	ValueSize uint32
-	ValuePos  uint32
+	ValuePos  uint64
 }
 
 type header struct {
@@ -57,7 +58,9 @@ type BitCaskHandle[K comparable, V any] struct {
 }
 
 type BitCaskOpts struct {
+	// a process is making use of both a writer and a reader
 	readWrite bool
+	// synchronizes into disk on every Put
 	syncOnPut bool
 }
 
@@ -94,9 +97,7 @@ func Open[K comparable, V any](dirname string, opts BitCaskOpts) (*BitCaskHandle
 
 func DefaultOptions() BitCaskOpts {
 	return BitCaskOpts{
-		// a process is making use of both a writer and a reader
 		readWrite: true,
-		// synchronizes into disk on every Put
 		syncOnPut: false,
 	}
 }
@@ -210,6 +211,70 @@ func readEntry[K comparable](file *os.File) ([]record[K], error) {
 	}
 }
 
+func readEntryHints[K comparable](file *os.File) ([]record[K], error) {
+	buf := make([]byte, hintHeaderSize)
+	errInvalidData := fmt.Errorf("%s contains invalid data", file.Name())
+
+	var records []record[K]
+
+	for {
+		bufRead, err := io.ReadFull(file, buf)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return records, nil
+			}
+			return nil, err
+		}
+
+		if bufRead != hintHeaderSize {
+			return nil, errInvalidData
+		}
+
+		var data hintHeader
+		bufConsumed, err := binary.Decode(buf, binary.BigEndian, &data)
+		if err != nil {
+			return nil, err
+		}
+
+		if bufConsumed != hintHeaderSize {
+			return nil, errInvalidData
+		}
+
+		keyBuf := make([]byte, int(data.KeySize))
+		keyRead, err := io.ReadFull(file, keyBuf)
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, errInvalidData
+			}
+			return nil, err
+		}
+
+		if keyRead != int(data.KeySize) {
+			return nil, errInvalidData
+		}
+
+		var key K
+
+		switch k := any(&key).(type) {
+		case *string:
+			*k = string(keyBuf)
+		default:
+			keyConsumed, err := binary.Decode(keyBuf, binary.BigEndian, k)
+			if err != nil {
+				return nil, err
+			}
+			if keyConsumed != int(data.KeySize) {
+				return nil, errInvalidData
+			}
+		}
+
+		entry := &keyDirEntry{id: file.Name(), valueSize: data.ValueSize, timestamp: data.Timestamp}
+		entry.valuePos.Store(uint64(data.ValuePos))
+		records = append(records, record[K]{key, entry})
+	}
+}
+
 func recoverKeyDir[K comparable](root *os.Root) (map[K]*keyDirEntry, error) {
 	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
@@ -217,14 +282,16 @@ func recoverKeyDir[K comparable](root *os.Root) (map[K]*keyDirEntry, error) {
 	}
 
 	type dataFile struct {
-		id   uint64
+		id   string
 		name string
+		hint bool
 	}
 
 	var files []dataFile
 
-	// TODO(fcasibu): hint files
-	for _, entry := range entries {
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		origEntryName := entry.Name()
 		if !entry.Type().IsRegular() {
 			continue
 		}
@@ -234,8 +301,18 @@ func recoverKeyDir[K comparable](root *os.Root) (map[K]*keyDirEntry, error) {
 			continue
 		}
 
-		id, err := strconv.ParseUint(before, 10, 64)
-		if err != nil {
+		hint := false
+		if i+1 < len(entries) {
+			hintEntry := entries[i+1]
+			beforeHint, foundHint := strings.CutSuffix(hintEntry.Name(), ".bitcask.hint")
+			if foundHint && beforeHint == before {
+				entry = hintEntry
+				i++
+				hint = true
+			}
+		}
+
+		if _, err := strconv.ParseUint(before, 10, 64); err != nil {
 			return nil, fmt.Errorf(
 				"invalid data filename %q: %w",
 				entry.Name(), err,
@@ -243,8 +320,9 @@ func recoverKeyDir[K comparable](root *os.Root) (map[K]*keyDirEntry, error) {
 		}
 
 		files = append(files, dataFile{
-			id:   id,
+			id:   origEntryName,
 			name: entry.Name(),
+			hint: hint,
 		})
 	}
 
@@ -260,7 +338,15 @@ func recoverKeyDir[K comparable](root *os.Root) (map[K]*keyDirEntry, error) {
 			return nil, err
 		}
 
-		records, readErr := readEntry[K](file)
+		var records []record[K]
+		var readErr error
+
+		if dataFile.hint {
+			records, readErr = readEntryHints[K](file)
+		} else {
+			records, readErr = readEntry[K](file)
+		}
+
 		closeErr := file.Close()
 
 		if err := errors.Join(readErr, closeErr); err != nil {
@@ -268,7 +354,7 @@ func recoverKeyDir[K comparable](root *os.Root) (map[K]*keyDirEntry, error) {
 		}
 
 		for _, record := range records {
-			record.entry.id = dataFile.name
+			record.entry.id = dataFile.id
 			keyDir[record.key] = record.entry
 		}
 	}
