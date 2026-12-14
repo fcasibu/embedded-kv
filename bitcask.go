@@ -1,19 +1,24 @@
 package embeddedkv
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sync"
 
 	"github.com/fcasibu/embedded-kv/internal/keycodec"
 	"github.com/fcasibu/embedded-kv/internal/keydir"
+	"github.com/fcasibu/embedded-kv/internal/utils"
 )
 
 type BitCaskHandle[K comparable, V any] struct {
-	mu       sync.RWMutex
-	root     *os.Root
-	keyDir   map[K]*keydir.Entry
-	keyCodec keycodec.KeyCodec[K]
+	root       *os.Root
+	keyDir     map[K]*keydir.KeyDirEntry
+	keyCodec   keycodec.KeyCodec[K]
+	dataFiles  map[string]*os.File
+	activeFile *os.File
+	once       sync.Once
+	closeErr   error
 }
 
 type BitCaskOpts struct {
@@ -46,7 +51,7 @@ func Open[K comparable, V any](dirname string, opts BitCaskOpts) (*BitCaskHandle
 		return nil, err
 	}
 
-	keyDir, err := keydir.Recover(root, keyCodec)
+	recovered, err := keydir.Recover(root, keyCodec)
 	if err != nil {
 		return nil, err
 	}
@@ -54,9 +59,11 @@ func Open[K comparable, V any](dirname string, opts BitCaskOpts) (*BitCaskHandle
 	initialized = true
 
 	return &BitCaskHandle[K, V]{
-		root:     root,
-		keyDir:   keyDir,
-		keyCodec: keyCodec,
+		root:       root,
+		keyDir:     recovered.KeyDir,
+		keyCodec:   keyCodec,
+		activeFile: recovered.ActiveFile,
+		dataFiles:  recovered.DataFiles,
 	}, nil
 }
 
@@ -73,27 +80,65 @@ func (b *BitCaskHandle[K, V]) Debug() {
 	}
 }
 
+// TODO(fcasibu): maybe just return error?
 func (b *BitCaskHandle[K, V]) Get(key K) (V, bool) {
-	panic("not implemented")
+	var zero V
+
+	entry, exists := b.keyDir[key]
+	if !exists {
+		return zero, false
+	}
+
+	file, exists := b.dataFiles[entry.ID]
+	if !exists {
+		return zero, false
+	}
+
+	value, err := entry.ReadValue[V](file)
+	if err != nil {
+		return zero, false
+	}
+
+	return value, true
 }
+
 func (b *BitCaskHandle[K, V]) Put(key K, value V) error {
-	panic("not implemented")
+	panic(utils.Todo("not yet implemented"))
 }
 func (b *BitCaskHandle[K, V]) Delete(key K) error {
-	panic("not implemented")
+	panic(utils.Todo("not yet implemented"))
 }
 func (b *BitCaskHandle[K, V]) ListKeys() ([]K, error) {
-	panic("not implemented")
+	panic(utils.Todo("not yet implemented"))
 }
 func (b *BitCaskHandle[K, V]) Fold[A any](func(acc *A, key K, value V) *A) A {
-	panic("not implemented")
+	panic(utils.Todo("not yet implemented"))
 }
 func (b *BitCaskHandle[K, V]) Merge(dirname string) error {
-	panic("not implemented")
+	panic(utils.Todo("not yet implemented"))
+
 }
 func (b *BitCaskHandle[K, V]) Sync() bool {
-	panic("not implemented")
+	panic(utils.Todo("not yet implemented"))
 }
-func (b *BitCaskHandle[K, V]) Close() bool {
-	panic("not implemented")
+
+func (b *BitCaskHandle[K, V]) Close() error {
+	b.once.Do(func() {
+		for _, file := range b.dataFiles {
+			b.closeErr = errors.Join(
+				b.closeErr,
+				file.Close(),
+			)
+		}
+
+		b.closeErr = errors.Join(
+			b.closeErr,
+			b.root.Close(),
+		)
+
+		b.keyDir = nil
+		b.dataFiles = nil
+	})
+
+	return b.closeErr
 }
