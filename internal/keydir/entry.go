@@ -2,7 +2,6 @@ package keydir
 
 import (
 	"io"
-	"sync/atomic"
 
 	"github.com/fcasibu/embedded-kv/internal/utils"
 )
@@ -10,7 +9,7 @@ import (
 type KeyDirEntry struct {
 	ID        string
 	ValueSize uint32
-	ValuePos  atomic.Uint64
+	ValuePos  int64
 	Timestamp uint64
 }
 
@@ -20,7 +19,7 @@ func (e *KeyDirEntry) ReadValue[V any](f io.ReaderAt) (V, error) {
 	sz := int(e.ValueSize)
 	buf := make([]byte, sz)
 
-	read, err := io.ReaderAt.ReadAt(f, buf, int64(e.ValuePos.Load()))
+	read, err := io.ReaderAt.ReadAt(f, buf, e.ValuePos)
 	if err != nil {
 		return value, err
 	}

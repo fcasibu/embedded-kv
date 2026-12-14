@@ -11,6 +11,7 @@ import (
 	"github.com/fcasibu/embedded-kv/internal/utils"
 )
 
+// TODO(fcasibu): reintroduce mutex later
 type BitCaskHandle[K comparable, V any] struct {
 	root       *os.Root
 	keyDir     map[K]*keydir.KeyDirEntry

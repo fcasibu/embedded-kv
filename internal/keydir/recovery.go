@@ -180,7 +180,7 @@ type hintHeader struct {
 	Timestamp uint64
 	KeySize   uint32
 	ValueSize uint32
-	ValuePos  uint64
+	ValuePos  int64
 }
 
 type header struct {
@@ -194,7 +194,7 @@ func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]re
 	buf := make([]byte, headerSize)
 
 	var records []record[K]
-	var offset uint64
+	var offset int64
 
 	for {
 		bufRead, err := io.ReadFull(file, buf)
@@ -239,11 +239,11 @@ func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]re
 			return nil, err
 		}
 
-		entry := &KeyDirEntry{ID: file.Name(), ValueSize: data.ValueSize, Timestamp: data.Timestamp}
-		entry.ValuePos.Store(offset + uint64(headerSize) + uint64(data.KeySize))
+		valuePos := offset + int64(headerSize) + int64(data.KeySize)
+		entry := &KeyDirEntry{ID: file.Name(), ValueSize: data.ValueSize, ValuePos: valuePos, Timestamp: data.Timestamp}
 		records = append(records, record[K]{key, entry})
 
-		offset += uint64(bufRead) + uint64(payloadRead)
+		offset += int64(bufRead) + int64(payloadRead)
 	}
 }
 
@@ -295,8 +295,7 @@ func readEntryHints[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) 
 			return nil, err
 		}
 
-		entry := &KeyDirEntry{ID: file.Name(), ValueSize: data.ValueSize, Timestamp: data.Timestamp}
-		entry.ValuePos.Store(uint64(data.ValuePos))
+		entry := &KeyDirEntry{ID: file.Name(), ValueSize: data.ValueSize, ValuePos: data.ValuePos, Timestamp: data.Timestamp}
 		records = append(records, record[K]{key, entry})
 	}
 }
