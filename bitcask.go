@@ -6,7 +6,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/fcasibu/embedded-kv/internal/keycodec"
+	"github.com/fcasibu/embedded-kv/internal/codec"
 	"github.com/fcasibu/embedded-kv/internal/keydir"
 	"github.com/fcasibu/embedded-kv/internal/utils"
 )
@@ -15,7 +15,8 @@ import (
 type BitCaskHandle[K comparable, V any] struct {
 	root       *os.Root
 	keyDir     map[K]*keydir.KeyDirEntry
-	keyCodec   keycodec.KeyCodec[K]
+	keyCodec   codec.Codec[K]
+	valueCodec codec.Codec[V]
 	dataFiles  map[string]*os.File
 	activeFile *os.File
 	once       sync.Once
@@ -31,7 +32,7 @@ type BitCaskOpts struct {
 
 func Open[K comparable, V any](dirname string, opts BitCaskOpts) (*BitCaskHandle[K, V], error) {
 	// TODO: Multi-process
-	if err := os.MkdirAll(dirname, 0755); err != nil {
+	if err := os.MkdirAll(dirname, 0o755); err != nil {
 		return nil, err
 	}
 
@@ -47,7 +48,7 @@ func Open[K comparable, V any](dirname string, opts BitCaskOpts) (*BitCaskHandle
 		}
 	}()
 
-	keyCodec, err := keycodec.Codec[K]()
+	keyCodec, err := codec.New[K]()
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +96,7 @@ func (b *BitCaskHandle[K, V]) Get(key K) (V, bool) {
 		return zero, false
 	}
 
-	value, err := entry.ReadValue[V](file)
+	value, err := entry.ReadValue(file, b.valueCodec)
 	if err != nil {
 		return zero, false
 	}
@@ -106,19 +107,23 @@ func (b *BitCaskHandle[K, V]) Get(key K) (V, bool) {
 func (b *BitCaskHandle[K, V]) Put(key K, value V) error {
 	panic(utils.Todo("not yet implemented"))
 }
+
 func (b *BitCaskHandle[K, V]) Delete(key K) error {
 	panic(utils.Todo("not yet implemented"))
 }
+
 func (b *BitCaskHandle[K, V]) ListKeys() ([]K, error) {
 	panic(utils.Todo("not yet implemented"))
 }
+
 func (b *BitCaskHandle[K, V]) Fold[A any](func(acc *A, key K, value V) *A) A {
 	panic(utils.Todo("not yet implemented"))
 }
+
 func (b *BitCaskHandle[K, V]) Merge(dirname string) error {
 	panic(utils.Todo("not yet implemented"))
-
 }
+
 func (b *BitCaskHandle[K, V]) Sync() bool {
 	panic(utils.Todo("not yet implemented"))
 }

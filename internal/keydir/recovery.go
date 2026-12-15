@@ -14,7 +14,7 @@ import (
 	"strings"
 	"unsafe"
 
-	"github.com/fcasibu/embedded-kv/internal/keycodec"
+	"github.com/fcasibu/embedded-kv/internal/codec"
 )
 
 const (
@@ -28,9 +28,7 @@ const (
 	hintHeaderSize = int(timestampSize + keySize + valSize + valuePos)
 )
 
-var (
-	ErrInvalidData = errors.New("invalid data")
-)
+var ErrInvalidData = errors.New("invalid data")
 
 type Recovered[K comparable] struct {
 	ActiveFile *os.File
@@ -44,7 +42,7 @@ type dataFile struct {
 	hintName string
 }
 
-func Recover[K comparable](root *os.Root, keyCodec keycodec.KeyCodec[K]) (recovered Recovered[K], err error) {
+func Recover[K comparable](root *os.Root, keyCodec codec.Codec[K]) (recovered Recovered[K], err error) {
 	recovered = Recovered[K]{
 		DataFiles: make(map[string]*os.File),
 		KeyDir:    make(map[K]*KeyDirEntry),
@@ -103,7 +101,7 @@ func recoverRecords[K comparable](
 	file *os.File,
 	df dataFile,
 	active bool,
-	codec keycodec.KeyCodec[K],
+	codec codec.Codec[K],
 ) ([]record[K], error) {
 	if active || df.hintName == "" {
 		return readEntry(file, codec)
@@ -190,7 +188,7 @@ type header struct {
 	ValueSize uint32
 }
 
-func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]record[K], error) {
+func readEntry[K comparable](file *os.File, keyCodec codec.Codec[K]) ([]record[K], error) {
 	buf := make([]byte, headerSize)
 
 	var records []record[K]
@@ -247,7 +245,7 @@ func readEntry[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]re
 	}
 }
 
-func readEntryHints[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) ([]record[K], error) {
+func readEntryHints[K comparable](file *os.File, keyCodec codec.Codec[K]) ([]record[K], error) {
 	buf := make([]byte, hintHeaderSize)
 	errInvalidData := fmt.Errorf("%s contains invalid data", file.Name())
 
@@ -278,7 +276,6 @@ func readEntryHints[K comparable](file *os.File, keyCodec keycodec.KeyCodec[K]) 
 
 		keyBuf := make([]byte, int(data.KeySize))
 		keyRead, err := io.ReadFull(file, keyBuf)
-
 		if err != nil {
 			if errors.Is(err, io.EOF) {
 				return nil, errInvalidData

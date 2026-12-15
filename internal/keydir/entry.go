@@ -3,7 +3,7 @@ package keydir
 import (
 	"io"
 
-	"github.com/fcasibu/embedded-kv/internal/utils"
+	"github.com/fcasibu/embedded-kv/internal/codec"
 )
 
 type KeyDirEntry struct {
@@ -13,8 +13,7 @@ type KeyDirEntry struct {
 	Timestamp uint64
 }
 
-// TODO(fcasibu): implement value codec
-func (e *KeyDirEntry) ReadValue[V any](f io.ReaderAt) (V, error) {
+func (e *KeyDirEntry) ReadValue[V any](f io.ReaderAt, codec codec.Codec[V]) (V, error) {
 	var value V
 	sz := int(e.ValueSize)
 	buf := make([]byte, sz)
@@ -28,12 +27,10 @@ func (e *KeyDirEntry) ReadValue[V any](f io.ReaderAt) (V, error) {
 		return value, ErrInvalidData
 	}
 
-	switch v := any(&value).(type) {
-	case *string:
-		*v = string(buf)
-	default:
-		panic(utils.Todo("not yet implemented"))
+	v, err := codec.Decode(buf)
+	if err != nil {
+		return v, err
 	}
 
-	return value, nil
+	return v, nil
 }
